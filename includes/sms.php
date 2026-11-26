@@ -307,19 +307,26 @@ function processDueSms(mysqli $conn, int $limit = 50): array
 }
 
 /**
- * Queue a reminder for every booked appointment that starts in ~24 hours.
- * Returns the number of reminders queued.
+ * Queue reminders for upcoming booked appointments.
+ * Each reminder is scheduled exactly 24 hours before the appointment.
+ * Appointments booked after the reminder time are skipped.
  */
 function queueDueReminders(mysqli $conn): int
 {
     $result = $conn->query(
-        "SELECT a.appointment_id
+        "SELECT a.appointment_id,
+                DATE_SUB(
+                    TIMESTAMP(s.slot_date, s.start_time),
+                    INTERVAL 24 HOUR
+                ) AS reminder_time
          FROM appointments a
-         LEFT JOIN slots s ON s.slot_id = a.slot_id
+         INNER JOIN slots s ON s.slot_id = a.slot_id
          WHERE a.status = 'booked'
-           AND s.slot_id IS NOT NULL
            AND TIMESTAMP(s.slot_date, s.start_time) > NOW()
-           AND TIMESTAMP(s.slot_date, s.start_time) <= DATE_ADD(NOW(), INTERVAL 24 HOUR)
+           AND a.booked_at <= DATE_SUB(
+                   TIMESTAMP(s.slot_date, s.start_time),
+                   INTERVAL 24 HOUR
+               )
            AND NOT EXISTS (
                SELECT 1 FROM sms_logs l
                WHERE l.appointment_id = a.appointment_id
@@ -328,10 +335,17 @@ function queueDueReminders(mysqli $conn): int
     );
 
     $count = 0;
+
     foreach ($result->fetch_all(MYSQLI_ASSOC) as $row) {
-        if (queueSms($conn, (int) $row['appointment_id'], 'appointment_reminder')) {
+        if (queueSms(
+            $conn,
+            (int) $row['appointment_id'],
+            'appointment_reminder',
+            $row['reminder_time']
+        )) {
             $count++;
         }
     }
+
     return $count;
 }
