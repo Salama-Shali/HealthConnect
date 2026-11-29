@@ -7,6 +7,11 @@ requireRole('clinic_staff');
 
 $userId = currentUserId();
 
+// CSRF token for the walk-in form (created here because the POST is handled before the layout loads).
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
 // 1. Resolve the staff member's assigned clinic (BR-07)
 $stmt = $conn->prepare("
     SELECT cs.clinic_id, c.name AS clinic_name, c.verification_status
@@ -31,6 +36,13 @@ $verificationStatus = $staffClinic['verification_status'];
 
 // 2. Handle Walk-In Registration POST
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'register_walkin') {
+    // Reject forged or expired form submissions.
+    if (!hash_equals($_SESSION['csrf_token'], $_POST['csrf_token'] ?? '')) {
+        $_SESSION['flash_error'] = "Invalid form submission. Please try again.";
+        header("Location: /HealthConnect/staff/walkin_booking.php");
+        exit;
+    }
+
     $fullName    = trim($_POST['full_name'] ?? '');
     $phoneNumber = trim($_POST['phone_number'] ?? '');
     $email       = trim($_POST['email'] ?? '');
@@ -44,8 +56,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'regis
         exit;
     }
 
-    // Basic Kenyan mobile format normalization/check (SRS 3.4.3)
-    if (!preg_match('/^(?:\+254|254|0)[17]\d{8}$/', $phoneNumber)) {
+    // Normalise the Kenyan mobile number to +254XXXXXXXXX (SRS 3.4.3), the same format
+    // used at registration, so an existing patient is always found by phone number.
+    $phoneClean = preg_replace('/[\s-]/', '', $phoneNumber);
+    if (preg_match('/^0([17]\d{8})$/', $phoneClean, $m) || preg_match('/^254([17]\d{8})$/', $phoneClean, $m) || preg_match('/^\+254([17]\d{8})$/', $phoneClean, $m)) {
+        $phoneNumber = '+254' . $m[1];
+    } else {
         $_SESSION['flash_error'] = "Please enter a valid Kenyan mobile number (e.g., 0712345678 or +254712345678).";
         header("Location: /HealthConnect/staff/walkin_booking.php");
         exit;
@@ -55,13 +71,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'regis
 
     try {
         // A. Look up existing user by phone number
-        $findUser = $conn->prepare("SELECT user_id, role FROM users WHERE phone_number = ? LIMIT 1");
+        $findUser = $conn->prepare("SELECT user_id, role, is_active FROM users WHERE phone_number = ? LIMIT 1");
         $findUser->bind_param("s", $phoneNumber);
         $findUser->execute();
         $existingUser = $findUser->get_result()->fetch_assoc();
         $findUser->close();
 
         if ($existingUser) {
+            // Only patient accounts can be booked in. A staff or admin phone number must never be linked.
+            if ($existingUser['role'] !== 'patient') {
+                throw new Exception("That phone number belongs to a non-patient account and cannot be registered as a walk-in.");
+            }
+            if ((int) $existingUser['is_active'] !== 1) {
+                throw new Exception("That patient account is suspended. Please contact an administrator.");
+            }
             $patientId = (int) $existingUser['user_id'];
         } else {
             // Create a new patient account for walk-in visitor
@@ -102,6 +125,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'regis
                   AND s.clinic_id = ?
                   AND s.slot_date = ?
                   AND s.status = 'available'
+                  AND TIMESTAMP(s.slot_date, s.start_time) > NOW()
                   AND a.appointment_id IS NULL
                 FOR UPDATE
             ");
@@ -111,7 +135,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'regis
             $slotCheck->close();
 
             if (!$validSlot) {
-                throw new Exception("The selected time slot is no longer available.");
+                throw new Exception("The selected time slot is no longer available or has already started.");
             }
         }
 
@@ -166,6 +190,7 @@ $openSlotsStmt = $conn->prepare("
     WHERE s.clinic_id = ?
       AND s.slot_date = CURDATE()
       AND s.status = 'available'
+      AND TIMESTAMP(s.slot_date, s.start_time) > NOW()
       AND a.appointment_id IS NULL
     ORDER BY s.start_time ASC
 ");
@@ -194,6 +219,7 @@ require_once __DIR__ . '/../includes/layout_header.php';
 <div class="card">
     <form method="POST" action="/HealthConnect/staff/walkin_booking.php">
         <input type="hidden" name="action" value="register_walkin">
+        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
 
         <div class="form-grid">
             <div class="form-group">
