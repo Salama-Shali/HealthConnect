@@ -103,6 +103,43 @@ $smsSent     = (int) $sms['sent'];
 $smsFailed   = (int) $sms['failed'];
 $smsDelivery = ($smsSent + $smsFailed) > 0 ? round($smsSent / ($smsSent + $smsFailed) * 100, 1) : 0.0;
 
+// 5. Slot utilization in the period.
+// A slot is "used" when it has a booked, attended or missed appointment (cancelled ones free the slot).
+// Slots staff have closed (status 'unavailable') are not counted as capacity.
+$stmt = $conn->prepare(
+    "SELECT c.clinic_id, c.name, c.verification_status,
+            COUNT(s.slot_id) AS total_slots,
+            SUM(a.appointment_id IS NOT NULL) AS used_slots,
+            SUM(a.status = 'attended') AS attended_slots,
+            SUM(a.status = 'missed')   AS missed_slots,
+            SUM(a.status = 'booked')   AS booked_slots,
+            SUM(a.appointment_id IS NULL AND TIMESTAMP(s.slot_date, s.start_time) <= NOW()) AS unused_past,
+            SUM(a.appointment_id IS NULL AND TIMESTAMP(s.slot_date, s.start_time) >  NOW()) AS open_upcoming
+     FROM clinics c
+     LEFT JOIN slots s
+            ON s.clinic_id = c.clinic_id
+           AND s.status = 'available'
+           AND s.slot_date BETWEEN ? AND ?
+     LEFT JOIN appointments a
+            ON a.slot_id = s.slot_id
+           AND a.status IN ('booked', 'attended', 'missed')
+     GROUP BY c.clinic_id, c.name, c.verification_status
+     ORDER BY total_slots DESC, c.name"
+);
+$stmt->bind_param("ss", $startDate, $endDate);
+$stmt->execute();
+$slotRows = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+$stmt->close();
+
+$slotTotals = ['total' => 0, 'used' => 0, 'unused_past' => 0, 'open_upcoming' => 0];
+foreach ($slotRows as $r) {
+    $slotTotals['total']         += (int) $r['total_slots'];
+    $slotTotals['used']          += (int) $r['used_slots'];
+    $slotTotals['unused_past']   += (int) $r['unused_past'];
+    $slotTotals['open_upcoming'] += (int) $r['open_upcoming'];
+}
+$slotUtilization = $slotTotals['total'] > 0 ? round($slotTotals['used'] / $slotTotals['total'] * 100, 1) : 0.0;
+
 $pageTitle = "System Reports";
 $activeNav = "reports";
 require_once __DIR__ . '/../includes/layout_header.php';
@@ -165,6 +202,11 @@ require_once __DIR__ . '/../includes/layout_header.php';
         <div class="stat-value"><?= $smsDelivery ?>%</div>
         <p class="page-subtitle"><?= $smsSent ?> sent &bull; <?= $smsFailed ?> failed attempts &bull; <?= (int) $sms['pending'] ?> pending (<?= (int) $sms['retries'] ?> retries)</p>
     </div>
+    <div class="card stat-card">
+        <h3>Slot Utilization</h3>
+        <div class="stat-value"><?= $slotUtilization ?>%</div>
+        <p class="page-subtitle"><?= $slotTotals['used'] ?> of <?= $slotTotals['total'] ?> slots used &bull; <?= $slotTotals['unused_past'] ?> went unused</p>
+    </div>
 </div>
 
 <div class="card">
@@ -192,6 +234,50 @@ require_once __DIR__ . '/../includes/layout_header.php';
                     <td><span class="badge badge-attended"><?= (int) $row['attended'] ?></span></td>
                     <td><span class="badge badge-missed"><?= (int) $row['missed'] ?></span></td>
                     <td><span class="badge badge-cancelled"><?= (int) $row['cancelled'] ?></span></td>
+                </tr>
+            <?php endforeach; ?>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="card">
+    <h2 style="margin-bottom: 0.25rem; font-size: 1.15rem;">Slot Utilization by Clinic</h2>
+    <p class="page-subtitle" style="margin-bottom: 1rem;">Slots offered by clinics in this period, and how many were actually booked. Cancelled bookings free the slot.</p>
+    <div class="table-responsive">
+        <table>
+            <thead>
+                <tr>
+                    <th>Clinic</th>
+                    <th>Slots Offered</th>
+                    <th>Slots Used</th>
+                    <th>Utilization</th>
+                    <th>Attended</th>
+                    <th>Missed</th>
+                    <th>Still Booked</th>
+                    <th>Unused (Past)</th>
+                    <th>Open (Upcoming)</th>
+                </tr>
+            </thead>
+            <tbody>
+            <?php foreach ($slotRows as $row): ?>
+                <?php
+                    $offered = (int) $row['total_slots'];
+                    $used    = (int) $row['used_slots'];
+                    $pct     = $offered > 0 ? round($used / $offered * 100, 1) : 0.0;
+                ?>
+                <tr>
+                    <td><strong><?= htmlspecialchars($row['name']) ?></strong></td>
+                    <td><?= $offered ?></td>
+                    <td><?= $used ?></td>
+                    <td>
+                        <?= $offered > 0 ? $pct . '%' : '<span style="color: var(--text-muted);">No slots</span>' ?>
+                    </td>
+                    <td><span class="badge badge-attended"><?= (int) $row['attended_slots'] ?></span></td>
+                    <td><span class="badge badge-missed"><?= (int) $row['missed_slots'] ?></span></td>
+                    <td><span class="badge badge-booked"><?= (int) $row['booked_slots'] ?></span></td>
+                    <td><?= (int) $row['unused_past'] ?></td>
+                    <td><?= (int) $row['open_upcoming'] ?></td>
                 </tr>
             <?php endforeach; ?>
             </tbody>
