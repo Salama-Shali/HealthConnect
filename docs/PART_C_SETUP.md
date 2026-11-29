@@ -8,6 +8,7 @@
 ## 2. Create the first admin
     php database/create_admin.php "Your Name" you@example.com 0712345678 "YourPassword1"
 Then log in; admins land on `/admin/dashboard.php`.
+The script never promotes an existing patient or staff account. To change an existing admin's password, add `--reset` at the end of the command.
 
 ## 3. Send reminders and retries automatically
 Schedule this every 5 minutes (Windows Task Scheduler or cron):
