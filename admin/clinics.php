@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/sms.php';
 
 requireRole('admin');
 
@@ -42,8 +43,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stmt->bind_param($types, ...$params);
         $stmt->execute();
 
-        if ($stmt->affected_rows === 1) {
-            $_SESSION['flash_success'] = "Clinic status changed to " . $newStatus . ".";
+                if ($stmt->affected_rows === 1) {
+            if ($action === 'suspend') {
+                try {
+                    $queuedNotifications = queueClinicSuspensionNotifications(
+                        $conn,
+                        (int) $clinicId
+                    );
+
+                    $_SESSION['flash_success'] =
+                        "Clinic suspended successfully. "
+                        . "$queuedNotifications patient notification(s) queued.";
+                } catch (Throwable $e) {
+                    error_log('Clinic suspension notification error: ' . $e->getMessage());
+
+                    $_SESSION['flash_success'] =
+                        "Clinic suspended successfully, but patient notifications could not be queued. "
+                        . "Please check the SMS logs.";
+                }
+            } else {
+                $_SESSION['flash_success'] = "Clinic status changed to " . $newStatus . ".";
+            }
         } else {
             $_SESSION['flash_error'] = "That change is not allowed for the clinic's current status.";
         }

@@ -11,7 +11,15 @@ if (PHP_SAPI !== 'cli') {
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/sms.php';
 
+$recovered = recoverStaleSmsClaims($conn);
+
 $queued = queueDueReminders($conn);
+
 $result = processDueSms($conn);
 
-echo date('Y-m-d H:i:s') . " | reminders queued: $queued | sent: {$result['sent']} | failed: {$result['failed']}\n";
+echo date('Y-m-d H:i:s')
+    . " | stale messages recovered: $recovered"
+    . " | reminders queued: $queued"
+    . " | sent: {$result['sent']}"
+    . " | failed: {$result['failed']}"
+    . " | skipped: {$result['skipped']}\n";

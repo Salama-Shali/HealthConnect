@@ -33,6 +33,11 @@ if (!$staffClinic) {
 $clinicId           = (int) $staffClinic['clinic_id'];
 $clinicName         = $staffClinic['clinic_name'];
 $verificationStatus = $staffClinic['verification_status'];
+// Do not allow walk-in registrations at unverified or suspended clinics.
+if ($verificationStatus !== 'verified') {
+    http_response_code(403);
+    exit("Walk-in registration is unavailable because this clinic is not currently verified.");
+}
 
 // 2. Handle Walk-In Registration POST
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'register_walkin') {

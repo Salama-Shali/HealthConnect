@@ -14,9 +14,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!hash_equals($_SESSION['csrf_token'], $_POST['csrf_token'] ?? '')) {
         $_SESSION['flash_error'] = "Invalid form submission. Please try again.";
     } else {
-        $queued = queueDueReminders($conn);
-        $result = processDueSms($conn);
-        $_SESSION['flash_success'] = "Queue processed: $queued reminder(s) queued, {$result['sent']} sent, {$result['failed']} failed.";
+       $recovered = recoverStaleSmsClaims($conn);
+$queued = queueDueReminders($conn);
+$result = processDueSms($conn);
+
+$_SESSION['flash_success'] =
+    "Queue processed: $recovered stale message(s) recovered, "
+    . "$queued reminder(s) queued, "
+    . "{$result['sent']} sent, "
+    . "{$result['failed']} failed, "
+    . "{$result['skipped']} skipped.";
     }
     header("Location: /HealthConnect/admin/sms_log.php");
     exit;
@@ -24,11 +31,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 // Filters and paging
 $statusFilter = $_GET['status'] ?? '';
-if (!in_array($statusFilter, ['pending', 'sent', 'failed'], true)) {
+if (!in_array($statusFilter, ['pending', 'processing', 'sent', 'failed'], true)) {
     $statusFilter = '';
 }
 $typeFilter = $_GET['type'] ?? '';
-if (!in_array($typeFilter, ['booking_confirmation', 'appointment_reminder', 'cancellation_confirmation'], true)) {
+if (!in_array($typeFilter, [
+    'booking_confirmation',
+    'appointment_reminder',
+    'cancellation_confirmation',
+    'clinic_suspension_notification'
+], true)) {
     $typeFilter = '';
 }
 
@@ -65,8 +77,14 @@ $typeLabels = [
     'booking_confirmation'      => 'Booking confirmation',
     'appointment_reminder'      => 'Reminder',
     'cancellation_confirmation' => 'Cancellation',
+    'clinic_suspension_notification' => 'Clinic suspension',
 ];
-$statusBadge = ['sent' => 'badge-attended', 'failed' => 'badge-cancelled', 'pending' => 'badge-booked'];
+$statusBadge = [
+    'sent' => 'badge-attended',
+    'failed' => 'badge-cancelled',
+    'pending' => 'badge-booked',
+    'processing' => 'badge-booked'
+];
 
 function smsPageLink(int $p, string $status, string $type): string
 {
@@ -95,7 +113,7 @@ require_once __DIR__ . '/../includes/layout_header.php';
             <label for="status">Status</label>
             <select id="status" name="status" class="form-control">
                 <option value="">All</option>
-                <?php foreach (['pending', 'sent', 'failed'] as $s): ?>
+                <?php foreach (['pending', 'processing', 'sent', 'failed'] as $s): ?>
                     <option value="<?= $s ?>" <?= $statusFilter === $s ? 'selected' : '' ?>><?= ucfirst($s) ?></option>
                 <?php endforeach; ?>
             </select>
@@ -146,6 +164,12 @@ require_once __DIR__ . '/../includes/layout_header.php';
                                 <small style="color: var(--danger-text);"><?= htmlspecialchars($r['error_message']) ?></small>
                             <?php elseif ($r['status'] === 'pending'): ?>
                                 <small style="color: var(--text-muted);">Due <?= htmlspecialchars(date('d M H:i', strtotime($r['scheduled_for']))) ?></small>
+                             <?php elseif ($r['status'] === 'processing'): ?>
+    <small style="color: var(--text-muted);">
+        Processing since
+        <?= !empty($r['processing_started_at'])
+            ? htmlspecialchars(date('d M H:i', strtotime($r['processing_started_at'])))
+            : 'time unavailable' ?> </small>
                             <?php elseif ($r['provider_message_id']): ?>
                                 <small style="color: var(--text-muted);"><?= htmlspecialchars($r['provider_message_id']) ?></small>
                             <?php endif; ?>

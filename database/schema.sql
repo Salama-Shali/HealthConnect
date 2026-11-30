@@ -182,11 +182,14 @@ CREATE TABLE sms_logs (
     message_type ENUM(
         'booking_confirmation',
         'appointment_reminder',
-        'cancellation_confirmation'
+        'cancellation_confirmation',
+        'clinic_suspension_notification'
     ) NOT NULL,
-    status ENUM('pending', 'sent', 'failed') NOT NULL DEFAULT 'pending',
+    status ENUM('pending', 'processing', 'sent', 'failed')
+    NOT NULL DEFAULT 'pending',
     attempt_number TINYINT UNSIGNED NOT NULL DEFAULT 1,
     scheduled_for DATETIME NOT NULL,
+    processing_started_at DATETIME NULL,
     sent_at DATETIME NULL,
     provider_message_id VARCHAR(150) NULL,
     error_message TEXT NULL,
@@ -194,6 +197,7 @@ CREATE TABLE sms_logs (
 
     KEY idx_sms_schedule (status, scheduled_for),
     KEY idx_sms_appointment (appointment_id, message_type),
+    KEY idx_sms_processing (status, processing_started_at),
 
     UNIQUE KEY uq_sms_attempt (
     appointment_id,

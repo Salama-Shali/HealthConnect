@@ -58,6 +58,7 @@ function africasTalkingSend(string $to, string $message): array
         CURLOPT_POSTFIELDS     => http_build_query($fields),
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT        => $cfg['timeout'],
+        CURLOPT_USERAGENT      => 'HealthConnect/1.0 (PHP)',
         CURLOPT_HTTPHEADER     => [
             'Accept: application/json',
             'Content-Type: application/x-www-form-urlencoded',
@@ -141,6 +142,9 @@ function buildSmsMessage(mysqli $conn, int $appointmentId, string $type): ?array
         case 'cancellation_confirmation':
             $text = "HealthConnect: Hi $first, your appointment at {$a['clinic_name']} on $date has been cancelled. Ref #{$a['appointment_id']}.";
             break;
+        case 'clinic_suspension_notification':
+             $text = "HealthConnect: {$a['clinic_name']} has been suspended. Your appointment on $when remains recorded. Please contact the clinic for further information. Ref #{$a['appointment_id']}.";
+             break;
         default:
             return null;
     }
@@ -184,31 +188,122 @@ function queueSms(mysqli $conn, int $appointmentId, string $type, ?string $sched
 
     return $created ? (int) $id : null;
 }
+/**
+ * Queue suspension notifications for patients with upcoming
+ * booked appointments at the affected clinic.
+ */
+function queueClinicSuspensionNotifications(mysqli $conn, int $clinicId): int
+{
+    $stmt = $conn->prepare(
+        "SELECT a.appointment_id
+         FROM appointments a
+         LEFT JOIN slots s ON s.slot_id = a.slot_id
+         WHERE a.clinic_id = ?
+           AND a.status = 'booked'
+           AND (
+               a.appointment_date > CURDATE()
+               OR (
+                   a.appointment_date = CURDATE()
+                   AND (s.start_time IS NULL OR s.start_time > CURTIME())
+               )
+           )
+         ORDER BY a.appointment_date ASC, s.start_time ASC"
+    );
+
+    $stmt->bind_param("i", $clinicId);
+    $stmt->execute();
+    $appointments = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+    $stmt->close();
+
+    $queued = 0;
+
+    foreach ($appointments as $appointment) {
+        $smsId = queueSms(
+            $conn,
+            (int) $appointment['appointment_id'],
+            'clinic_suspension_notification'
+        );
+
+        if ($smsId !== null) {
+            $queued++;
+        }
+    }
+
+    return $queued;
+}
 
 /**
- * Send one pending sms_logs row, record the result, and schedule a retry on failure.
- * Returns true if the SMS was sent.
+ * Process one pending SMS and schedule a retry if sending fails.
+ * Returns true when sent, false when failed, or null when skipped/not claimed.
  */
-function processSmsRow(mysqli $conn, int $smsId): bool
+function processSmsRow(mysqli $conn, int $smsId): ?bool
 {
     $cfg = smsConfig();
 
-    // Claim the row so two workers cannot send it twice.
-    $claim = $conn->prepare("UPDATE sms_logs SET status = 'pending' WHERE sms_id = ? AND status = 'pending'");
+// Lock the pending row while claiming it.
+$conn->begin_transaction();
+
+try {
+    $stmt = $conn->prepare(
+        "SELECT sms_id
+         FROM sms_logs
+         WHERE sms_id = ?
+           AND status = 'pending'
+           AND scheduled_for <= NOW()
+         LIMIT 1
+         FOR UPDATE"
+    );
+
+    $stmt->bind_param("i", $smsId);
+    $stmt->execute();
+    $pending = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    if (!$pending) {
+        $conn->commit();
+        return null;
+    }
+
+    $claim = $conn->prepare(
+        "UPDATE sms_logs
+         SET status = 'processing',
+             processing_started_at = NOW()
+         WHERE sms_id = ?
+           AND status = 'pending'"
+    );
+
     $claim->bind_param("i", $smsId);
     $claim->execute();
+    $claimed = $claim->affected_rows === 1;
     $claim->close();
 
-    $stmt = $conn->prepare("SELECT * FROM sms_logs WHERE sms_id = ? AND status = 'pending' LIMIT 1");
+    if (!$claimed) {
+        $conn->commit();
+        return null;
+    }
+
+    $stmt = $conn->prepare(
+        "SELECT *
+         FROM sms_logs
+         WHERE sms_id = ?
+           AND status = 'processing'
+         LIMIT 1"
+    );
+
     $stmt->bind_param("i", $smsId);
     $stmt->execute();
     $log = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    if (!$log) {
-        return false;
-    }
+    $conn->commit();
 
+    if (!$log) {
+        return null;
+    }
+} catch (Throwable $e) {
+    $conn->rollback();
+    throw $e;
+}
     $msg   = buildSmsMessage($conn, (int) $log['appointment_id'], $log['message_type']);
     $error = null;
     $messageId = null;
@@ -218,11 +313,17 @@ function processSmsRow(mysqli $conn, int $smsId): bool
         $error = 'Appointment not found or message type unsupported.';
     } elseif ($log['message_type'] === 'appointment_reminder' && $msg['status'] !== 'booked') {
         // Appointment was cancelled/attended in the meantime: no reminder needed.
-        $upd = $conn->prepare("UPDATE sms_logs SET status = 'failed', error_message = 'Skipped: appointment no longer booked.' WHERE sms_id = ?");
+        $upd = $conn->prepare(
+    "UPDATE sms_logs
+     SET status = 'failed',
+         processing_started_at = NULL,
+         error_message = 'Skipped: appointment no longer booked.'
+     WHERE sms_id = ? AND status = 'processing'"
+);
         $upd->bind_param("i", $smsId);
         $upd->execute();
         $upd->close();
-        return false;
+        return null;
     } else {
         $phone = normalizeKenyanPhone($log['recipient_phone']);
         if (!$phone) {
@@ -236,9 +337,15 @@ function processSmsRow(mysqli $conn, int $smsId): bool
     }
 
     if ($ok) {
-        $upd = $conn->prepare("UPDATE sms_logs
-                               SET status = 'sent', sent_at = NOW(), provider_message_id = ?, error_message = NULL
-                               WHERE sms_id = ?");
+        $upd = $conn->prepare(
+    "UPDATE sms_logs
+     SET status = 'sent',
+         processing_started_at = NULL,
+         sent_at = NOW(),
+         provider_message_id = ?,
+         error_message = NULL
+     WHERE sms_id = ? AND status = 'processing'"
+);
         $upd->bind_param("si", $messageId, $smsId);
         $upd->execute();
         $upd->close();
@@ -246,7 +353,13 @@ function processSmsRow(mysqli $conn, int $smsId): bool
     }
 
     // Failed: mark this attempt, then queue the next attempt if any remain.
-    $upd = $conn->prepare("UPDATE sms_logs SET status = 'failed', error_message = ? WHERE sms_id = ?");
+    $upd = $conn->prepare(
+    "UPDATE sms_logs
+     SET status = 'failed',
+         processing_started_at = NULL,
+         error_message = ?
+     WHERE sms_id = ? AND status = 'processing'"
+);
     $upd->bind_param("si", $error, $smsId);
     $upd->execute();
     $upd->close();
@@ -271,20 +384,50 @@ function processSmsRow(mysqli $conn, int $smsId): bool
 }
 
 /**
- * Booking confirmation: queue it and try to send straight away.
- * Never throws, so a failed SMS can never break a booking.
+ * Queue a booking confirmation for background processing.
+ * Never sends SMS directly, so SMS delivery cannot delay booking.
  */
 function sendBookingConfirmationSms(mysqli $conn, int $appointmentId): void
 {
     try {
-        $smsId = queueSms($conn, $appointmentId, 'booking_confirmation');
-        if ($smsId) {
-            processSmsRow($conn, $smsId);
-        }
+        queueSms($conn, $appointmentId, 'booking_confirmation');
     } catch (Throwable $e) {
         error_log('SMS confirmation error: ' . $e->getMessage());
     }
 }
+
+/**
+ * Recover SMS messages abandoned by workers that crashed.
+ * Re-queues the same attempt after 10 minutes.
+ */
+function recoverStaleSmsClaims(mysqli $conn, int $staleMinutes = 10): int
+{
+    $staleMinutes = max(1, (int) $staleMinutes);
+    $staleSeconds = $staleMinutes * 60;
+
+    $stmt = $conn->prepare(
+        "UPDATE sms_logs
+         SET status = 'pending',
+             processing_started_at = NULL,
+             error_message = CONCAT_WS(
+                 ' | ',
+                 NULLIF(error_message, ''),
+                 'Recovered stale processing claim; retrying same attempt.'
+             )
+         WHERE status = 'processing'
+           AND processing_started_at IS NOT NULL
+           AND TIMESTAMPDIFF(SECOND, processing_started_at, NOW()) >= ?"
+    );
+
+    $stmt->bind_param("i", $staleSeconds);
+    $stmt->execute();
+
+    $recovered = $stmt->affected_rows;
+    $stmt->close();
+
+    return $recovered;
+}
+
 
 /** Send every pending SMS whose time has come. Returns counts for display/logging. */
 function processDueSms(mysqli $conn, int $limit = 50): array
@@ -299,11 +442,25 @@ function processDueSms(mysqli $conn, int $limit = 50): array
          LIMIT " . (int) $limit
     );
 
+    $skipped = 0;
+
     foreach ($result->fetch_all(MYSQLI_ASSOC) as $row) {
-        processSmsRow($conn, (int) $row['sms_id']) ? $sent++ : $failed++;
+        $outcome = processSmsRow($conn, (int) $row['sms_id']);
+
+        if ($outcome === true) {
+            $sent++;
+        } elseif ($outcome === false) {
+            $failed++;
+        } else {
+            $skipped++;
+        }
     }
 
-    return ['sent' => $sent, 'failed' => $failed];
+    return [
+        'sent' => $sent,
+        'failed' => $failed,
+        'skipped' => $skipped
+    ];
 }
 
 /**
