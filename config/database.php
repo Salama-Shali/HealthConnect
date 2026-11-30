@@ -1,6 +1,6 @@
 <?php
 // HealthConnect database connection
-
+date_default_timezone_set('Africa/Nairobi');
 $host = "localhost";
 $username = "root";
 $password = "";

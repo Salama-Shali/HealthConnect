@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/../includes/auth.php';
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/sms.php';
 
 // Only logged-in patients can book appointments.
 requireRole('patient');
@@ -122,6 +123,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     // Complete the transaction.
                     $conn->commit();
 
+                    // Send the booking confirmation SMS (never blocks the booking).
+                    sendBookingConfirmationSms($conn, (int) $appointmentId);
+
                     // Save confirmation details for the next page request.
                     $_SESSION['booking_confirmation'] = [
                         'appointment_id' => $appointmentId,
@@ -233,7 +237,7 @@ require_once __DIR__ . '/../includes/patient_layout_header.php';
         </div>
 
         <p style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 1.25rem;">
-            SMS confirmation will be handled through the SMS integration.
+            A confirmation SMS is on its way to your phone. If it does not arrive, your booking is still valid.
         </p>
 
         <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
