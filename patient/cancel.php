@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/../includes/auth.php';
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/sms.php';
 
 // Only logged-in patients can cancel appointments.
 requireRole('patient');
@@ -52,9 +53,16 @@ try {
     $stmt->close();
 
     if ($cancelled) {
-        // The database releases the slot when status becomes cancelled.
-        header("Location: appointments.php?cancelled=1");
-    } else {
+    // Queue a cancellation confirmation without blocking the cancellation.
+    try {
+        queueSms($conn, (int) $appointmentId, 'cancellation_confirmation');
+    } catch (Throwable $e) {
+        error_log("Cancellation SMS queue error: " . $e->getMessage());
+    }
+
+    // The database releases the slot when status becomes cancelled.
+    header("Location: appointments.php?cancelled=1");
+} else {
         header("Location: appointments.php?cancel_error=1");
     }
 
